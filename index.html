@@ -36,6 +36,7 @@ h1 b{font-weight:500;background:linear-gradient(120deg,#f3d9a4,#e8b7c3 60%,#f3d9
 .card .who b{color:#f3d9a4;font-weight:500}
 .card .line{width:44px;height:1px;margin:14px auto;background:linear-gradient(90deg,transparent,#d8b978,transparent)}
 .card .meme{font-size:13px;font-weight:300;letter-spacing:.1em;color:rgba(245,239,228,.88);line-height:1.8}
+.card .share{margin-top:10px;font-size:12px;font-weight:300;letter-spacing:.18em;color:rgba(245,239,228,.72)}
 .card .year{margin-top:12px;font-size:11px;letter-spacing:.5em;text-indent:.5em;color:rgba(243,217,164,.85)}
 .lights{position:absolute;inset:-7px;border-radius:32px;pointer-events:none}
 .lights span{position:absolute;width:5px;height:5px;border-radius:50%;background:#f3d9a4;opacity:0;box-shadow:0 0 10px 2px rgba(243,217,164,.75)}
@@ -77,6 +78,7 @@ h1 b{font-weight:500;background:linear-gradient(120deg,#f3d9a4,#e8b7c3 60%,#f3d9
     <div class="who" id="who"></div>
     <div class="line"></div>
     <div class="meme" id="meme"></div>
+    <div class="share">截图发给 TA，一起跨年</div>
     <div class="year">2026 → 2027</div>
   </div>
 </div>
@@ -87,7 +89,7 @@ const FRIENDS=[
  {n:'大鹏',g:'linear-gradient(145deg,#8a7a5b,#54482e)'},{n:'糖糖',g:'linear-gradient(145deg,#d1a3b4,#8a5a6e)'},
  {n:'阿凯',g:'linear-gradient(145deg,#5f8a94,#33525a)'},{n:'一诺',g:'linear-gradient(145deg,#a89a7d,#665c40)'}];
 const $=id=>document.getElementById(id),stage=$('stage'),avatar=$('avatar'),nameEl=$('name'),hint=$('hint'),ring=$('ring'),countEl=$('count');
-let idx=0,state='spin',holdStart=0,raf=0,spinTimer=0,muted=false;
+let idx=0,draws=0,state='spin',holdStart=0,raf=0,spinTimer=0,muted=false;
 function show(i){const f=FRIENDS[i];avatar.textContent=f.n[0];avatar.style.background=f.g;nameEl.textContent='@'+f.n;}
 function spin(speed){clearInterval(spinTimer);spinTimer=setInterval(()=>{idx=(idx+1)%FRIENDS.length;show(idx);},speed);}
 show(0);spin(420);
@@ -136,6 +138,7 @@ function arp(intense){if(!AC||muted)return;const c=CHORDS[Math.floor(step/4)%4];
  if(intense&&step%2===0)tone(55,AC.currentTime,.22,.32,'sine');step++;}
 function startMusic(intense){audio();if(AC&&AC.state==='suspended')AC.resume();
  clearInterval(arpTimer);arp(intense);arpTimer=setInterval(()=>arp(intense),intense?300:520);}
+function tickSound(n){if(!AC||muted)return;const t=AC.currentTime;[0,.09].forEach((o,i)=>tone(n===3?1318.5:987.8,t+o,.16,.22,'sine'));}
 function revealSound(){if(!AC||muted)return;const t=AC.currentTime;
  [261.6,329.6,392,493.9,587.3].forEach((f,i)=>tone(f,t+i*.07,2.6,.14,'triangle'));
  tone(1046.5,t+.1,1.8,.07,'sine');}
@@ -145,20 +148,21 @@ const btn=$('hold');
 function press(e){e.preventDefault();if(state==='closed')return;
  if(state==='revealed'){stage.classList.remove('revealed');}
  state='closed';holdStart=performance.now();stage.classList.add('closed');
- hint.textContent='心里想一个人，3秒后睁眼';spin(110);spawnRing();startMusic(true);
+ hint.textContent='心里想一个人，3秒后睁眼';let lastSec=0;spin(110);spawnRing();startMusic(true);
  const tick=()=>{if(state!=='closed')return;const p=(performance.now()-holdStart)/3000;
   ring.style.strokeDashoffset=603*(1-Math.min(1,p));
-  countEl.textContent=p<.34?'3':p<.67?'2':'1';
+  const sec=p<.34?3:p<.67?2:1;countEl.textContent=sec;if(sec!==lastSec){lastSec=sec;tickSound(sec);}
   if(p>=1){reveal();return;}raf=requestAnimationFrame(tick);};tick();}
 function release(){if(state!=='closed')return;cancelAnimationFrame(raf);
  state='spin';stage.classList.remove('closed');ring.style.strokeDashoffset=603;
- hint.textContent='没闭够 · 再试一次';spin(420);startMusic(false);}
+ hint.textContent='还没到 3 秒，再试一次';spin(420);startMusic(false);}
 function reveal(){state='revealed';clearInterval(spinTimer);cancelAnimationFrame(raf);
  idx=Math.floor(Math.random()*FRIENDS.length);show(idx);const f=FRIENDS[idx];
  stage.classList.remove('closed');stage.classList.add('revealed');
- ring.style.strokeDashoffset=0;hint.textContent='睁眼啦 · 再闭眼按住屏幕 3 秒换一个';
+ ring.style.strokeDashoffset=0;draws++;const dl=draws===1?'第一眼':draws===2?'又看了一眼':'再看一眼';
+ hint.textContent=dl+' · 再闭眼按住屏幕 3 秒换一个';
  $('who').innerHTML=`最想和你跨年的是 <b>@${f.n}</b>`;
- $('meme').textContent=`我是${f.n}，以朋友的身份陪你跨年`;
+ $('meme').textContent='冬夜航班，以朋友的身份陪你跨年';
  fireworks();revealSound();startMusic(false);}
 btn.addEventListener('pointerdown',press);
 addEventListener('pointerup',release);addEventListener('pointercancel',release);
