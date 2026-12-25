@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>冬夜航班 · 谁最想和你跨年</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#0a1030; font-family:"PingFang SC","Microsoft YaHei",sans-serif; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; background:radial-gradient(ellipse at 50% 30%, #16205c 0%, #0a1030 70%); }
+  canvas { display:block; border-radius:6px; box-shadow:0 18px 60px rgba(0,0,0,.55); cursor:pointer; touch-action:manipulation; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+"use strict";
+/* ============================================================
+   冬夜航班 · 谁最想和你跨年（原型）
+   玩法：闭上眼睛，心里想一个人，3秒后睁眼。
+         按住按钮/空格满3秒=闭眼（画面渐暗、星光汇聚、
+         倒计时3-2-1、轮播在暗处加速），松开提前=没闭够重来，
+         满3秒睁眼瞬间烟花揭晓 + 2026→2027 + 飞机拉横幅。
+         揭晓后再按住3秒换一个重抽。
+   注意：好友为演示数据；真部署靠抖音像塑好友组件（待核实，
+   见 README）。不露脸，闭眼3秒只作触发（像塑眼部状态持续计时待实查）。
+   性能：背景预渲染、粒子池、DPR 上限 1.5、dt 钳制。
+   ============================================================ */
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d");
+
+var W = 0, H = 0, DPR = 1;          // 逻辑尺寸（竖屏 9:16 适配）
+var bgCanvas = null;                // 预渲染背景
+
+/* ---------- 演示好友（真部署替换为像塑好友组件数据） ---------- */
+var DEMO_FRIENDS = [
+  { name:"Mia",  skin:"#ffd9b8", hair:"#3a2a20", hairStyle:0, bg:"#ff8fa3", acc:"bow" },
+  { name:"大鹏", skin:"#f2c49b", hair:"#191919", hairStyle:1, bg:"#5aa9e6", acc:"cap" },
+  { name:"阿哲", skin:"#ffe3c2", hair:"#5b3a1e", hairStyle:2, bg:"#7fc8a9", acc:"glasses" },
+  { name:"小满", skin:"#fff0dd", hair:"#8a4b2a", hairStyle:3, bg:"#f6c453", acc:"star" },
+  { name:"Leo",  skin:"#e8b48c", hair:"#222222", hairStyle:1, bg:"#9b8cf2", acc:"none" },
+  { name:"糖糖", skin:"#ffd9b8", hair:"#b23a48", hairStyle:0, bg:"#ffb4a2", acc:"bow" },
+  { name:"老白", skin:"#f2c49b", hair:"#444444", hairStyle:2, bg:"#6c8ebf", acc:"glasses" },
+  { name:"Nini", skin:"#fff0dd", hair:"#2e2e4f", hairStyle:3, bg:"#e5989b", acc:"star" }
+];
+
+/* ---------- 状态机 ---------- */
+var state = "spin";        // spin 待闭眼轮播 / closing 闭眼计时中 / reveal 揭晓
+var closeT = 0;            // 已闭眼秒数（满3秒揭晓）
+var holding = false;       // 是否按住（模拟闭眼）
+var toast = ""; var toastT = 0; // 「没闭够」提示
+var offset = 0;            // 轮播偏移（以头像个数为单位，浮点）
+var speed = 2.6;           // 轮播速度 个/秒
+var stopTarget = 0;        // 锁定目标 offset（整数）
+var lockedIndex = -1;      // 锁定好友下标
+var revealT = 0;           // 揭晓动画计时
+var time = 0;
+var planeX = -0.3;         // 飞机位置（0~1+ 横穿）
+var planeTrail = [];       // 光带轨迹点（定长环形使用）
+var fireworkTimer = 0;
+
+/* ---------- 粒子池 ---------- */
+function makePool(n){ var a=[]; for(var i=0;i<n;i++) a.push({alive:false,x:0,y:0,vx:0,vy:0,life:0,maxLife:1,size:2,color:"#fff",grav:0}); return a; }
+var sparks = makePool(420);   // 烟花粒子
+var snow = makePool(130);     // 雪花
+function spawn(pool, x,y,vx,vy,life,size,color,grav){
+  for(var i=0;i<pool.length;i++){ var p=pool[i]; if(!p.alive){
+    p.alive=true; p.x=x; p.y=y; p.vx=vx; p.vy=vy; p.life=life; p.maxLife=life;
+    p.size=size; p.color=color; p.grav=grav||0; return p;
+  }}
+  return null;
+}
+var converge = makePool(90); // 闭眼时星光向中心汇聚
+var FW_COLORS = ["#ffd166","#ff8fa3","#8ecae6","#caffbf","#ffc6ff","#ffffff"];
+function launchFirework(){
+  var cx = W*(0.18+Math.random()*0.64), cy = H*(0.14+Math.random()*0.30);
+  var color = FW_COLORS[(Math.random()*FW_COLORS.length)|0];
+  var n = 46 + ((Math.random()*26)|0);
+  for(var i=0;i<n;i++){
+    var a = (i/n)*Math.PI*2 + Math.random()*0.15;
+    var sp = (0.10+Math.random()*0.16)*W;
+    spawn(sparks, cx, cy, Math.cos(a)*sp, Math.sin(a)*sp,
+          0.9+Math.random()*0.7, 1.6+Math.random()*2.2, color, H*0.10);
+  }
+}
+function initSnow(){
+  for(var i=0;i<snow.length;i++){
+    var p=snow[i]; p.alive=true;
+    p.x=Math.random()*W; p.y=Math.random()*H;
+    p.vx=-6+Math.random()*12; p.vy=22+Math.random()*38;
+    p.size=1+Math.random()*2.6; p.life=1e9; p.maxLife=1e9; p.color="#ffffff"; p.grav=0;
+  }
+}
+
+/* ---------- 尺寸与背景预渲染 ---------- */
+function resize(){
+  var vw = window.innerWidth, vh = window.innerHeight;
+  var w = Math.min(vw, vh*9/16), h = w*16/9;
+  if(h>vh){ h=vh; w=h*9/16; }
+  DPR = Math.min(window.devicePixelRatio||1, 1.5);
+  W = w; H = h;
+  canvas.style.width = w+"px"; canvas.style.height = h+"px";
+  canvas.width = Math.round(w*DPR); canvas.height = Math.round(h*DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  renderBackground();
+  initSnow();
+}
+function renderBackground(){
+  bgCanvas = document.createElement("canvas");
+  bgCanvas.width = Math.round(W*DPR); bgCanvas.height = Math.round(H*DPR);
+  var b = bgCanvas.getContext("2d");
+  b.setTransform(DPR,0,0,DPR,0,0);
+  // 夜空渐变
+  var g = b.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,"#0b123f"); g.addColorStop(0.45,"#1b2a6b");
+  g.addColorStop(0.72,"#3a4a8f"); g.addColorStop(1,"#5a6bb0");
+  b.fillStyle=g; b.fillRect(0,0,W,H);
+  // 星星（预渲染，不逐帧算）
+  for(var i=0;i<170;i++){
+    var sx=Math.random()*W, sy=Math.random()*H*0.62, sr=Math.random()*1.5+0.4;
+    b.globalAlpha = 0.35+Math.random()*0.65;
+    b.fillStyle = Math.random()<0.15 ? "#ffe9b8" : "#ffffff";
+    b.beginPath(); b.arc(sx,sy,sr,0,Math.PI*2); b.fill();
+  }
+  b.globalAlpha=1;
+  // 月亮 + 光晕
+  var mx=W*0.82, my=H*0.11, mr=W*0.055;
+  var halo=b.createRadialGradient(mx,my,mr*0.5,mx,my,mr*4.2);
+  halo.addColorStop(0,"rgba(255,244,200,0.55)"); halo.addColorStop(1,"rgba(255,244,200,0)");
+  b.fillStyle=halo; b.beginPath(); b.arc(mx,my,mr*4.2,0,Math.PI*2); b.fill();
+  b.fillStyle="#fff6d8"; b.beginPath(); b.arc(mx,my,mr,0,Math.PI*2); b.fill();
+  b.fillStyle="rgba(230,214,170,0.7)";
+  b.beginPath(); b.arc(mx-mr*0.3,my-mr*0.2,mr*0.16,0,Math.PI*2); b.fill();
+  b.beginPath(); b.arc(mx+mr*0.25,my+mr*0.3,mr*0.12,0,Math.PI*2); b.fill();
+  // 远山
+  b.fillStyle="#27336e";
+  b.beginPath(); b.moveTo(0,H*0.74);
+  for(var x=0;x<=W;x+=W/8) b.lineTo(x, H*0.74 - Math.sin(x/W*Math.PI*2.2)*H*0.035 - H*0.01);
+  b.lineTo(W,H); b.lineTo(0,H); b.closePath(); b.fill();
+  // 城市灯火（楼群 + 窗光，预渲染）
+  var baseY=H*0.92;
+  var bx=0;
+  while(bx<W){
+    var bw=W*(0.07+Math.random()*0.09), bh=H*(0.07+Math.random()*0.16);
+    b.fillStyle = Math.random()<0.5 ? "#141c48" : "#1a2358";
+    b.fillRect(bx, baseY-bh, bw, bh);
+    var cols=Math.max(2,(bw/11)|0), rows=Math.max(3,(bh/13)|0);
+    for(var cx2=0;cx2<cols;cx2++) for(var ry=0;ry<rows;ry++){
+      if(Math.random()<0.52){
+        b.fillStyle = Math.random()<0.8 ? "rgba(255,209,102,0.95)" : "rgba(174,226,255,0.95)";
+        b.fillRect(bx+4+cx2*(bw-8)/cols, baseY-bh+5+ry*(bh-10)/rows, 3.2, 4.2);
+      }
+    }
+    bx+=bw+2;
+  }
+  // 雪地
+  var sg=b.createLinearGradient(0,H*0.92,0,H);
+  sg.addColorStop(0,"#dfe8ff"); sg.addColorStop(1,"#aebfe8");
+  b.fillStyle=sg;
+  b.beginPath(); b.moveTo(0,H*0.92);
+  b.quadraticCurveTo(W*0.3,H*0.905,W*0.55,H*0.925);
+  b.quadraticCurveTo(W*0.8,H*0.945,W,H*0.92);
+  b.lineTo(W,H); b.lineTo(0,H); b.closePath(); b.fill();
+  // 雪地微光
+  for(var s2=0;s2<60;s2++){
+    b.globalAlpha=0.25+Math.random()*0.5; b.fillStyle="#ffffff";
+    b.beginPath(); b.arc(Math.random()*W, H*0.925+Math.random()*H*0.07, Math.random()*1.4+0.4,0,Math.PI*2); b.fill();
+  }
+  b.globalAlpha=1;
+}
+
+/* ---------- 头像绘制（程序化卡通脸，演示用） ---------- */
+function drawAvatar(c, x, y, r, f){
+  // 底圆
+  c.save();
+  c.beginPath(); c.arc(x,y,r,0,Math.PI*2); c.clip();
+  c.fillStyle=f.bg; c.fillRect(x-r,y-r,r*2,r*2);
+  // 肩膀/衣服
+  c.fillStyle="rgba(255,255,255,0.85)";
+  c.beginPath(); c.ellipse(x, y+r*1.05, r*0.72, r*0.55, 0, 0, Math.PI*2); c.fill();
+  // 脸
+  c.fillStyle=f.skin;
+  c.beginPath(); c.ellipse(x, y+r*0.08, r*0.52, r*0.58, 0, 0, Math.PI*2); c.fill();
+  // 头发
+  c.fillStyle=f.hair;
+  if(f.hairStyle===0){ // 长发
+    c.beginPath(); c.ellipse(x, y-r*0.05, r*0.62, r*0.72, 0, Math.PI, Math.PI*2); c.fill();
+    c.fillRect(x-r*0.62, y-r*0.1, r*0.22, r*0.85);
+    c.fillRect(x+r*0.40, y-r*0.1, r*0.22, r*0.85);
+    c.beginPath(); c.ellipse(x, y-r*0.38, r*0.54, r*0.30, 0, Math.PI, Math.PI*2); c.fill();
+  } else if(f.hairStyle===1){ // 短发
+    c.beginPath(); c.ellipse(x, y-r*0.30, r*0.55, r*0.38, 0, Math.PI, Math.PI*2); c.fill();
+  } else if(f.hairStyle===2){ // 侧分
+    c.beginPath(); c.ellipse(x-r*0.06, y-r*0.32, r*0.56, r*0.36, -0.18, Math.PI, Math.PI*2); c.fill();
+  } else { // 丸子头
+    c.beginPath(); c.arc(x, y-r*0.78, r*0.26, 0, Math.PI*2); c.fill();
+    c.beginPath(); c.ellipse(x, y-r*0.34, r*0.55, r*0.36, 0, Math.PI, Math.PI*2); c.fill();
+  }
+  // 眼睛（笑眼弧线）+ 眉毛
+  c.strokeStyle="#2b2118"; c.lineWidth=Math.max(1.4,r*0.045); c.lineCap="round";
+  c.beginPath(); c.arc(x-r*0.20, y+r*0.10, r*0.085, Math.PI*1.08, Math.PI*1.92); c.stroke();
+  c.beginPath(); c.arc(x+r*0.20, y+r*0.10, r*0.085, Math.PI*1.08, Math.PI*1.92); c.stroke();
+  // 腮红
+  c.fillStyle="rgba(255,120,140,0.45)";
+  c.beginPath(); c.ellipse(x-r*0.34, y+r*0.28, r*0.11, r*0.07, 0,0,Math.PI*2); c.fill();
+  c.beginPath(); c.ellipse(x+r*0.34, y+r*0.28, r*0.11, r*0.07, 0,0,Math.PI*2); c.fill();
+  // 嘴（笑）
+  c.strokeStyle="#a14a3a"; c.lineWidth=Math.max(1.4,r*0.05);
+  c.beginPath(); c.arc(x, y+r*0.30, r*0.16, Math.PI*0.15, Math.PI*0.85); c.stroke();
+  // 配饰
+  if(f.acc==="glasses"){
+    c.strokeStyle="#263238"; c.lineWidth=Math.max(1.2,r*0.04);
+    c.beginPath(); c.arc(x-r*0.20, y+r*0.06, r*0.17, 0, Math.PI*2); c.stroke();
+    c.beginPath(); c.arc(x+r*0.20, y+r*0.06, r*0.17, 0, Math.PI*2); c.stroke();
+    c.beginPath(); c.moveTo(x-r*0.03,y+r*0.06); c.lineTo(x+r*0.03,y+r*0.06); c.stroke();
+  } else if(f.acc==="cap"){
+    c.fillStyle="#e63946";
+    c.beginPath(); c.ellipse(x, y-r*0.44, r*0.58, r*0.30, 0, Math.PI, Math.PI*2); c.fill();
+    c.beginPath(); c.ellipse(x+r*0.30, y-r*0.42, r*0.42, r*0.10, 0.08, 0, Math.PI*2); c.fill();
+  } else if(f.acc==="bow"){
+    c.fillStyle="#ff5d8f";
+    c.beginPath(); c.ellipse(x+r*0.42, y-r*0.55, r*0.20, r*0.13, -0.6, 0, Math.PI*2); c.fill();
+    c.beginPath(); c.ellipse(x+r*0.66, y-r*0.38, r*0.20, r*0.13, 0.6, 0, Math.PI*2); c.fill();
+    c.beginPath(); c.arc(x+r*0.54, y-r*0.46, r*0.09, 0, Math.PI*2); c.fill();
+  } else if(f.acc==="star"){
+    c.fillStyle="#ffd166";
+    starPath(c, x-r*0.48, y-r*0.42, r*0.16, r*0.07);
+    c.fill();
+  }
+  c.restore();
+  // 描边
+  c.strokeStyle="rgba(255,255,255,0.9)"; c.lineWidth=Math.max(2,r*0.05);
+  c.beginPath(); c.arc(x,y,r,0,Math.PI*2); c.stroke();
+}
+function starPath(c,x,y,R,r){
+  c.beginPath();
+  for(var i=0;i<10;i++){
+    var rad = i%2===0?R:r, a=-Math.PI/2 + i*Math.PI/5;
+    var px=x+Math.cos(a)*rad, py=y+Math.sin(a)*rad;
+    if(i===0) c.moveTo(px,py); else c.lineTo(px,py);
+  }
+  c.closePath();
+}
+
+/* ---------- 飞机 + 光带 + 横幅 ---------- */
+function drawPlane(c, px, py, s, withBanner){
+  // 光带
+  if(planeTrail.length>1){
+    for(var i=1;i<planeTrail.length;i++){
+      var t=i/planeTrail.length;
+      c.strokeStyle="rgba(255,214,140,"+(t*0.75).toFixed(3)+")";
+      c.lineWidth=1+t*3.2*s; c.lineCap="round";
+      c.beginPath(); c.moveTo(planeTrail[i-1].x, planeTrail[i-1].y);
+      c.lineTo(planeTrail[i].x, planeTrail[i].y); c.stroke();
+    }
+  }
+  c.save(); c.translate(px,py); c.scale(s,s);
+  // 机身
+  c.fillStyle="#eef3ff";
+  c.beginPath(); c.ellipse(0,0,26,7.5,0,0,Math.PI*2); c.fill();
+  c.beginPath(); c.moveTo(24,0); c.quadraticCurveTo(31,-1,26,-5); c.lineTo(16,-5); c.closePath(); c.fill();
+  // 尾翼
+  c.fillStyle="#ff8fa3";
+  c.beginPath(); c.moveTo(-22,-2); c.lineTo(-30,-14); c.lineTo(-22,-14); c.lineTo(-15,-3); c.closePath(); c.fill();
+  // 主翼
+  c.fillStyle="#c9d6f5";
+  c.beginPath(); c.moveTo(2,2); c.lineTo(-8,16); c.lineTo(-14,16); c.lineTo(-6,2); c.closePath(); c.fill();
+  c.beginPath(); c.moveTo(4,-3); c.lineTo(-4,-15); c.lineTo(-9,-15); c.lineTo(-3,-3); c.closePath(); c.fill();
+  // 舷窗
+  c.fillStyle="#ffd166";
+  for(var i2=0;i2<6;i2++){ c.beginPath(); c.arc(-12+i2*6,-1.5,1.7,0,Math.PI*2); c.fill(); }
+  // 驾驶舱
+  c.fillStyle="#8ecae6";
+  c.beginPath(); c.ellipse(19,-2.5,4.5,3,0,0,Math.PI*2); c.fill();
+  c.restore();
+  // 横幅
+  if(withBanner){
+    var bw=W*0.52, bh=H*0.045;
+    var bx=px-34*s-bw, by=py-bh/2+Math.sin(time*2.2)*3;
+    c.strokeStyle="rgba(255,255,255,0.65)"; c.lineWidth=1.2;
+    c.beginPath(); c.moveTo(px-30*s,py); c.lineTo(bx+bw,by+3); c.stroke();
+    c.beginPath(); c.moveTo(px-30*s,py+4*s); c.lineTo(bx+bw,by+bh-3); c.stroke();
+    c.fillStyle="#ff5d8f";
+    roundRect(c,bx,by,bw,bh,8); c.fill();
+    c.fillStyle="#ffffff";
+    c.font="bold "+Math.round(bh*0.58)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+    c.textAlign="center"; c.textBaseline="middle";
+    c.fillText("✈ 一起跨年吧", bx+bw/2, by+bh/2+1);
+  }
+}
+function roundRect(c,x,y,w,h,r){
+  c.beginPath();
+  c.moveTo(x+r,y); c.arcTo(x+w,y,x+w,y+h,r); c.arcTo(x+w,y+h,x,y+h,r);
+  c.arcTo(x,y+h,x,y,r); c.arcTo(x,y,x+w,y,r); c.closePath();
+}
+
+/* ---------- 主逻辑 ---------- */
+function holdStart(){ // 按住 = 闭上眼睛
+  if(holding) return;
+  if(state==="spin"){
+    holding=true; state="closing"; closeT=0; toast="";
+  } else if(state==="reveal" && revealT>0.6){
+    holding=true; state="closing"; closeT=0; revealT=0; lockedIndex=-1; toast="";
+  }
+}
+function holdEnd(){ // 松开 = 睁眼；没满3秒不算
+  if(!holding) return;
+  holding=false;
+  if(state==="closing"){
+    state="spin"; speed=2.6;
+    toast="没闭够，再试一次"; toastT=1.6; closeT=0;
+  }
+  // reveal 状态松开无事发生（已睁眼揭晓）
+}
+function lockAndReveal(){ // 满3秒睁眼瞬间揭晓
+  var n=DEMO_FRIENDS.length;
+  lockedIndex=((Math.round(offset)%n)+n)%n;
+  offset=Math.round(offset);
+  state="reveal"; revealT=0; fireworkTimer=0; closeT=0;
+  launchFirework(); launchFirework(); launchFirework();
+}
+canvas.addEventListener("pointerdown", function(e){ e.preventDefault(); holdStart(); });
+window.addEventListener("pointerup", function(){ holdEnd(); });
+window.addEventListener("pointercancel", function(){ holdEnd(); });
+window.addEventListener("keydown", function(e){
+  if((e.code==="Space"||e.code==="Enter") && !e.repeat){ e.preventDefault(); holdStart(); }
+});
+window.addEventListener("keyup", function(e){
+  if(e.code==="Space"||e.code==="Enter"){ e.preventDefault(); holdEnd(); }
+});
+window.addEventListener("resize", resize);
+
+function update(dt){
+  time+=dt;
+  // 飞机横穿 + 光带
+  planeX += dt*0.085;
+  if(planeX>1.55){ planeX=-0.75; planeTrail.length=0; }
+  var px=planeX*W, py=H*0.185+Math.sin(time*1.4)*H*0.008;
+  planeTrail.push({x:px-30*(W/420), y:py+3});
+  if(planeTrail.length>46) planeTrail.shift();
+
+  if(toastT>0) toastT-=dt;
+  if(state==="spin"){
+    speed += (2.6-speed)*Math.min(1,dt*2);
+    offset += speed*dt;
+  } else if(state==="closing"){
+    closeT += dt;
+    // 轮播在暗处加速：2.6 → 9 个/秒
+    speed = 2.6 + (closeT/3)*6.4;
+    offset += speed*dt;
+    // 星光汇聚：从四周向轮播中心飞
+    if(Math.random()<0.75){
+      var a=Math.random()*Math.PI*2, rad=W*(0.42+Math.random()*0.25);
+      var sx=W/2+Math.cos(a)*rad, sy=H*0.545+Math.sin(a)*rad*1.25;
+      var dx=W/2-sx, dy=H*0.545-sy, d=Math.sqrt(dx*dx+dy*dy)||1;
+      spawn(converge, sx, sy, dx/d*W*0.55, dy/d*W*0.55, d/(W*0.55), 1.6+Math.random()*2.2,
+            Math.random()<0.4?"#ffd166":"#ffffff", 0);
+    }
+    if(closeT>=3) lockAndReveal();
+  } else if(state==="reveal"){
+    revealT+=dt;
+    fireworkTimer-=dt;
+    if(fireworkTimer<=0 && revealT<4.2){ launchFirework(); fireworkTimer=0.55+Math.random()*0.5; }
+  }
+  // 粒子
+  var i,p;
+  for(i=0;i<sparks.length;i++){ p=sparks[i]; if(!p.alive) continue;
+    p.life-=dt; if(p.life<=0){ p.alive=false; continue; }
+    p.vy+=p.grav*dt; p.vx*= (1-0.9*dt); p.vy*=(1-0.4*dt);
+    p.x+=p.vx*dt; p.y+=p.vy*dt;
+  }
+  for(i=0;i<converge.length;i++){ p=converge[i]; if(!p.alive) continue;
+    p.life-=dt; if(p.life<=0){ p.alive=false; continue; }
+    p.x+=p.vx*dt; p.y+=p.vy*dt;
+  }
+  for(i=0;i<snow.length;i++){ p=snow[i]; if(!p.alive) continue;
+    p.x+= (p.vx+Math.sin(time*1.3+i)*7)*dt; p.y+=p.vy*dt;
+    if(p.y>H+4){ p.y=-4; p.x=Math.random()*W; }
+    if(p.x<-4) p.x=W+4; if(p.x>W+4) p.x=-4;
+  }
+}
+
+/* ---------- 绘制 ---------- */
+function draw(){
+  ctx.drawImage(bgCanvas,0,0,W,H);
+  var cx=W/2;
+
+  // 品牌字
+  ctx.textAlign="center"; ctx.textBaseline="middle";
+  ctx.fillStyle="rgba(255,255,255,0.92)";
+  ctx.font="600 "+Math.round(W*0.038)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+  ctx.fillText("❄ 冬 夜 航 班 ❄", cx, H*0.055);
+
+  // 飞机（揭晓时拉横幅）
+  var ps=W/420;
+  drawPlane(ctx, planeX*W, H*0.185+Math.sin(time*1.4)*H*0.008, ps, state==="reveal");
+
+  if(state==="spin"||state==="closing"){
+    // 主标题
+    ctx.fillStyle="#ffffff";
+    ctx.font="bold "+Math.round(W*0.088)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+    ctx.fillText("谁最想和你跨年？", cx, H*0.30);
+    ctx.fillStyle="rgba(255,233,184,0.95)";
+    ctx.font="600 "+Math.round(W*0.045)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+    ctx.fillText("闭上眼睛，心里想一个人", cx, H*0.348);
+    ctx.fillStyle="rgba(255,255,255,0.85)";
+    ctx.font="600 "+Math.round(W*0.04)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+    ctx.fillText("3 秒后睁眼", cx, H*0.382);
+
+    // 好友轮播带
+    var cy=H*0.545, gap=W*0.30, baseR=W*0.115;
+    // 中央高亮框
+    ctx.strokeStyle="rgba(255,209,102,0.95)"; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.arc(cx,cy,baseR*1.28+Math.sin(time*4)*2,0,Math.PI*2); ctx.stroke();
+    ctx.fillStyle="#ffd166";
+    ctx.beginPath();
+    ctx.moveTo(cx-10,cy-baseR*1.28-16); ctx.lineTo(cx+10,cy-baseR*1.28-16); ctx.lineTo(cx,cy-baseR*1.28-4);
+    ctx.closePath(); ctx.fill();
+    var n=DEMO_FRIENDS.length;
+    for(var k=-2;k<=2;k++){
+      var idx=Math.round(offset)+k;
+      var frac=offset-Math.round(offset);
+      var f=DEMO_FRIENDS[((idx%n)+n)%n];
+      var x=cx+(k-frac)*gap;
+      var dist=Math.abs(k-frac);
+      var r=baseR*(1.18-dist*0.20);
+      ctx.globalAlpha=Math.max(0.25,1-dist*0.34);
+      drawAvatar(ctx,x,cy,r,f);
+      ctx.globalAlpha=1;
+      if(dist<0.5){
+        ctx.fillStyle="#ffffff";
+        ctx.font="bold "+Math.round(W*0.052)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+        ctx.fillText("@"+f.name, cx, cy+baseR*1.62);
+      }
+    }
+    // 底部提示按钮感
+    if(state==="closing"){
+      // 画面渐暗（闭眼感）
+      ctx.fillStyle="rgba(4,6,26,"+(0.25+ (closeT/3)*0.52).toFixed(3)+")";
+      ctx.fillRect(0,0,W,H);
+      // 星光汇聚
+      for(var ci=0;ci<converge.length;ci++){ var cp=converge[ci]; if(!cp.alive) continue;
+        ctx.globalAlpha=Math.min(1,cp.life*2.2); ctx.fillStyle=cp.color;
+        ctx.beginPath(); ctx.arc(cp.x,cp.y,cp.size,0,Math.PI*2); ctx.fill();
+      }
+      ctx.globalAlpha=1;
+      // 中央仍亮着的轮播高亮圈 + 倒计时
+      ctx.strokeStyle="rgba(255,209,102,0.95)"; ctx.lineWidth=3;
+      ctx.beginPath(); ctx.arc(cx,cy,baseR*1.28,0,Math.PI*2); ctx.stroke();
+      var remain=Math.max(1,Math.ceil(3-closeT));
+      var frac=1-((3-closeT)%1);
+      ctx.fillStyle="#ffffff";
+      ctx.font="bold "+Math.round(W*0.20*(0.85+frac*0.3))+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+      ctx.fillText(String(remain), cx, cy);
+      // 进度环
+      ctx.strokeStyle="#ffd166"; ctx.lineWidth=5; ctx.lineCap="round";
+      ctx.beginPath(); ctx.arc(cx,cy,baseR*1.48,-Math.PI/2,-Math.PI/2+(closeT/3)*Math.PI*2); ctx.stroke();
+      ctx.fillStyle="rgba(255,255,255,0.92)";
+      ctx.font="600 "+Math.round(W*0.042)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+      ctx.fillText("心里想着那个人…别睁眼", cx, H*0.75);
+    }
+    if(toastT>0 && toast){
+      ctx.globalAlpha=Math.min(1,toastT);
+      ctx.fillStyle="#ffd166";
+      ctx.font="bold "+Math.round(W*0.05)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+      ctx.fillText("👀 "+toast, cx, H*0.75);
+      ctx.globalAlpha=1;
+    }
+    drawPill(cx, H*0.80, state==="spin" ? "按住 = 闭眼（按满 3 秒）" : "闭眼中…别松手");
+  } else {
+    // ===== 揭晓 =====
+    var f2=DEMO_FRIENDS[lockedIndex];
+    var pop = revealT<0.45 ? easeOutBack(revealT/0.45) : 1;
+    var bob = Math.sin(time*2)*4;
+    // 结果卡（可截图分享感）
+    var cardW=W*0.84, cardH=H*0.52, cardX=cx-cardW/2, cardY=H*0.27;
+    ctx.save();
+    ctx.shadowColor="rgba(0,0,0,0.45)"; ctx.shadowBlur=26; ctx.shadowOffsetY=10;
+    ctx.fillStyle="rgba(255,255,255,0.96)";
+    roundRect(ctx,cardX,cardY,cardW,cardH,26); ctx.fill();
+    ctx.restore();
+    // 卡片顶部彩带
+    ctx.save();
+    roundRect(ctx,cardX,cardY,cardW,cardH,26); ctx.clip();
+    var cg=ctx.createLinearGradient(cardX,cardY,cardX+cardW,cardY);
+    cg.addColorStop(0,"#ff8fa3"); cg.addColorStop(0.5,"#ffd166"); cg.addColorStop(1,"#8ecae6");
+    ctx.fillStyle=cg; ctx.fillRect(cardX,cardY,cardW,H*0.016);
+    ctx.restore();
+
+    ctx.fillStyle="#5a6bb0";
+    ctx.font="600 "+Math.round(W*0.042)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+    ctx.fillText("最想和你跨年的是", cx, cardY+H*0.055);
+    // 大头像
+    var bigR=W*0.185*pop;
+    // 光环
+    ctx.strokeStyle="rgba(255,209,102,"+(0.65+Math.sin(time*3)*0.3).toFixed(3)+")";
+    ctx.lineWidth=4;
+    ctx.beginPath(); ctx.arc(cx,cardY+H*0.205+bob,bigR+9,0,Math.PI*2); ctx.stroke();
+    drawAvatar(ctx,cx,cardY+H*0.205+bob,Math.max(1,bigR),f2);
+    ctx.fillStyle="#1b2a6b";
+    ctx.font="bold "+Math.round(W*0.082)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+    ctx.fillText("@"+f2.name, cx, cardY+H*0.365);
+    // 2026 → 2027
+    var yearT=Math.min(1,Math.max(0,(revealT-0.5)/0.9));
+    ctx.font="bold "+Math.round(W*0.062)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+    if(yearT<1){
+      var flip=Math.abs(Math.cos(yearT*Math.PI));
+      ctx.save(); ctx.translate(cx,cardY+H*0.435); ctx.scale(1,Math.max(0.08,flip));
+      ctx.fillStyle= yearT<0.5 ? "#9aa7d4" : "#ff5d8f";
+      ctx.fillText(yearT<0.5 ? "2026" : "2027", 0, 0);
+      ctx.restore();
+    } else {
+      ctx.fillStyle="#ff5d8f";
+      ctx.fillText("🎆 2027 · 一起跨年 🎆", cx, cardY+H*0.435);
+    }
+    ctx.fillStyle="rgba(90,107,176,0.85)";
+    ctx.font=Math.round(W*0.034)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+    ctx.fillText("冬夜航班 · 谁最想和你跨年", cx, cardY+cardH-H*0.032);
+
+    drawPill(cx, H*0.855, "再按住闭眼 3 秒，换一个");
+  }
+
+  // 烟花粒子
+  for(var i=0;i<sparks.length;i++){ var p=sparks[i]; if(!p.alive) continue;
+    ctx.globalAlpha=Math.max(0,p.life/p.maxLife);
+    ctx.fillStyle=p.color;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.size,0,Math.PI*2); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  // 雪花
+  ctx.fillStyle="#ffffff";
+  for(var j=0;j<snow.length;j++){ var s=snow[j]; if(!s.alive) continue;
+    ctx.globalAlpha=0.35+ (s.size/3.6)*0.6;
+    ctx.beginPath(); ctx.arc(s.x,s.y,s.size,0,Math.PI*2); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  // 演示数据标注
+  ctx.fillStyle="rgba(255,255,255,0.55)";
+  ctx.font=Math.round(W*0.028)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+  ctx.fillText("演示好友数据 · 真部署抽取你的好友", cx, H*0.972);
+}
+function drawPill(cx,y,text){
+  ctx.font="bold "+Math.round(W*0.044)+"px 'PingFang SC','Microsoft YaHei',sans-serif";
+  var tw=ctx.measureText(text).width, pw=tw+W*0.11, ph=H*0.052;
+  var pulse=1+Math.sin(time*3.2)*0.02;
+  ctx.save(); ctx.translate(cx,y); ctx.scale(pulse,pulse);
+  ctx.fillStyle="#ff8c42";
+  roundRect(ctx,-pw/2,-ph/2,pw,ph,ph/2); ctx.fill();
+  ctx.fillStyle="#ffffff"; ctx.textAlign="center"; ctx.textBaseline="middle";
+  ctx.fillText(text,0,1);
+  ctx.restore();
+}
+function easeOutBack(t){ var c=1.70158; return 1+(c+1)*Math.pow(t-1,3)+c*Math.pow(t-1,2); }
+
+/* ---------- 主循环 ---------- */
+var lastTs=0;
+function frame(ts){
+  var dt=Math.min(0.05,(ts-lastTs)/1000||0.016);
+  lastTs=ts;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+resize();
+requestAnimationFrame(frame);
+
+/* 供逻辑模拟测试读取（不影响玩法） */
+window.__NY = {
+  holdStart: holdStart,
+  holdEnd: holdEnd,
+  getCloseT: function(){ return closeT; },
+  getToast: function(){ return toastT>0 ? toast : ""; },
+  getState: function(){ return state; },
+  getLocked: function(){ return lockedIndex>=0 ? DEMO_FRIENDS[lockedIndex].name : null; },
+  step: function(dt){ update(dt); },
+  friends: DEMO_FRIENDS.length
+};
+</script>
+</body>
+</html>
